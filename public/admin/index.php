@@ -324,9 +324,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if (!can('users')) throw new RuntimeException('Выгрузка доступна только администратору.');
                 set_setting('b24x_category', (string)($_POST['category'] ?? ''));
                 $src = b24db_configured() ? 'db' : 'rest';
-                if ($src === 'db' && (string)($_POST['dbpass'] ?? '') === '') throw new RuntimeException('Введите пароль MySQL.');
+                if ($src === 'db' && trim((string)($_POST['dbpass'] ?? '')) === '') throw new RuntimeException('Введите пароль MySQL.');
                 $job = b24x_job_start(['from' => (string)$_POST['from'], 'to' => (string)$_POST['to'], 'kind' => (string)($_POST['kind'] ?? 'all'), 'source' => $src,
-                    'mask' => empty($_POST['nomask']), 'system' => !empty($_POST['system']), 'category' => (string)($_POST['category'] ?? '')], (string)$me['login'], (string)($_POST['dbpass'] ?? ''));
+                    'mask' => empty($_POST['nomask']), 'system' => !empty($_POST['system']), 'category' => (string)($_POST['category'] ?? '')], (string)$me['login'], trim((string)($_POST['dbpass'] ?? '')));
                 unset($_POST['dbpass']);
                 app_log('b24x start ' . $job['id'] . ' ' . $job['params']['from'] . '..' . $job['params']['to'] . ' ' . $job['params']['kind'] . ' by ' . $me['login'] . ($job['params']['mask'] ? '' : ' (без маскировки)'));
                 go('tab=settings#b24x', 'Выгрузка запущена. Ход показан ниже, файл можно будет скачать по готовности.');
@@ -340,7 +340,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 go('tab=settings#b24x', 'Выгрузка отменяется.');
             case 'b24x_check':
                 if (!can('users')) throw new RuntimeException('Только для администратора.');
-                $view['b24x_check'] = b24db_configured() ? b24db_check((string)($_POST['dbpass'] ?? '')) : b24x_check();
+                $view['b24x_check'] = b24db_configured() ? b24db_check(trim((string)($_POST['dbpass'] ?? ''))) : b24x_check();
                 unset($_POST['dbpass']);
                 $tab = 'settings';
                 break;

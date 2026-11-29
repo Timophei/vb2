@@ -132,7 +132,8 @@ function b24db_connect(string $password, B24dbTunnel $t): PDO
             PDO::MYSQL_ATTR_USE_BUFFERED_QUERY => true,
         ]);
     } catch (PDOException $e) {
-        throw new RuntimeException('MySQL: ' . $e->getMessage());
+        $hint = str_contains($e->getMessage(), '[1045]') ? ' — SSH-туннель работает, но MySQL не принял пароль: проверьте, что введён текущий пароль vb2_read без лишних символов' : '';
+        throw new RuntimeException('MySQL: ' . $e->getMessage() . $hint);
     }
     // предохранители: только чтение, ни один запрос не дольше 60 с (MySQL 5.7+ / MariaDB)
     foreach (['SET SESSION TRANSACTION READ ONLY', 'SET SESSION MAX_EXECUTION_TIME = 60000', 'SET SESSION max_statement_time = 60'] as $q) {
