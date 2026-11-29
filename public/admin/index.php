@@ -323,6 +323,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             case 'b24x_start':
                 if (!can('users')) throw new RuntimeException('Выгрузка доступна только администратору.');
                 set_setting('b24x_category', (string)($_POST['category'] ?? ''));
+                set_setting('b24x_from', (string)$_POST['from']);
+                set_setting('b24x_to', (string)$_POST['to']);
                 $src = b24db_configured() ? 'db' : 'rest';
                 if ($src === 'db' && trim((string)($_POST['dbpass'] ?? '')) === '') throw new RuntimeException('Введите пароль MySQL.');
                 $job = b24x_job_start(['from' => (string)$_POST['from'], 'to' => (string)$_POST['to'], 'kind' => (string)($_POST['kind'] ?? 'all'), 'source' => $src,

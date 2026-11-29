@@ -551,6 +551,11 @@ function b24x_clean_text(string $t): string
     $t = preg_replace('/\[(user|chat|call|send|put|context)=[^\]]*\](.*?)\[\/\1\]/isu', '$2', $t);
     $t = preg_replace('/\[\/?(b|i|u|s|quote|code|color[^\]]*|size[^\]]*|icon[^\]]*|attach[^\]]*)\]/iu', '', $t);
     $t = preg_replace('/-{20,}/', '———', $t);
+    // эмодзи Битрикс хранит как :f09fa49d: (байты UTF-8 в hex)
+    $t = preg_replace_callback('/:((?:[0-9a-f]{2}){3,4}):/', function ($m) {
+        $c = hex2bin($m[1]);
+        return $c !== false && mb_check_encoding($c, 'UTF-8') ? $c : $m[0];
+    }, (string)$t);
     return trim(html_entity_decode((string)$t, ENT_QUOTES | ENT_HTML5, 'UTF-8'));
 }
 
@@ -795,19 +800,32 @@ function b24x_crm_xlsx(array $data): string
             $leadId ?: '', implode(', ', $bb['deal'] ?? []), implode(', ', $bb['contact'] ?? []), $leadId && isset($data['leads'][$leadId]) ? b24x_dt($data['leads'][$leadId]['DATE_CREATE']) : ''];
     }
 
-    $dlg = [['Сессия', 'Начата', 'Закрыта', 'Линия', 'Канал', 'Ответственный', 'Реплик клиента', 'Реплик сотрудников', 'Реплик бота', 'Первая реплика клиента', 'Первый ответ (не клиент, не система)',
-        'Лид ID', 'Лид создан', 'Лид повторный', 'Лид статус', 'Сделка ID', 'Сделка стадия', 'Контакт ID', 'Контакт создан']];
+    // Диалоги: связи и поля сессии Битрикса; счётчики реплик — только если переписка выгружалась
+    $withMsgs = $data['hist'] !== [];
+    $head = ['Сессия', 'Начата', 'Закрыта', 'Линия', 'Канал', 'Ответственный'];
+    if ($withMsgs) array_push($head, 'Реплик клиента', 'Реплик сотрудников', 'Реплик бота', 'Первая реплика клиента', 'Первый ответ (бот или сотрудник)');
+    array_push($head, 'Первый ответ (Битрикс)', 'До первого ответа, с (Битрикс)', 'В рабочее время линии (Битрикс)', 'Сообщений (Битрикс)',
+        'Лид ID', 'Лид создан', 'Лид повторный', 'Лид статус', 'Сделка ID', 'Сделка стадия', 'Контакт ID', 'Контакт создан');
+    $dlg = [$head];
     foreach (b24x_dialog_records($data) as $r) {
-        $cnt = ['client' => 0, 'manager' => 0, 'bot' => 0];
-        $firstClient = $firstReply = '';
-        foreach ($r['messages'] as $m) {
-            if (isset($cnt[$m['author_type']])) $cnt[$m['author_type']]++;
-            if ($m['author_type'] === 'client' && $firstClient === '') $firstClient = $m['at'];
-            if (in_array($m['author_type'], ['manager', 'bot'], true) && $firstClient !== '' && $firstReply === '') $firstReply = $m['at'];
+        $row = [$r['session_id'], $r['started'], $r['ended'], $r['line'] ?: $r['line_id'], $r['connector'], $r['responsible']];
+        if ($withMsgs) {
+            $cnt = ['client' => 0, 'manager' => 0, 'bot' => 0];
+            $firstClient = $firstReply = '';
+            foreach ($r['messages'] as $m) {
+                if (isset($cnt[$m['author_type']])) $cnt[$m['author_type']]++;
+                if ($m['author_type'] === 'client' && $firstClient === '') $firstClient = $m['at'];
+                if (in_array($m['author_type'], ['manager', 'bot'], true) && $firstClient !== '' && $firstReply === '') $firstReply = $m['at'];
+            }
+            array_push($row, $cnt['client'], $cnt['manager'], $cnt['bot'], $firstClient, $firstReply);
         }
-        $dlg[] = [$r['session_id'], $r['started'], $r['ended'], $r['line'] ?: $r['line_id'], $r['connector'], $r['responsible'], $cnt['client'], $cnt['manager'], $cnt['bot'],
-            $firstClient, $firstReply, $r['lead']['id'] ?? '', $r['lead']['created'] ?? '', !empty($r['lead']['return_customer']) ? 'да' : '', $r['lead']['status'] ?? '',
-            $r['deal']['id'] ?? '', isset($r['deal']['stage']) ? $r['deal']['pipeline'] . ' / ' . $r['deal']['stage'] : '', $r['contact']['id'] ?? '', $r['contact']['created'] ?? ''];
+        $ss = $r['session'] ?? [];
+        $wt = (string)($ss['worktime'] ?? '');
+        array_push($row, $ss['date_first_answer'] ?? '', isset($ss['time_first_answer']) ? (int)$ss['time_first_answer'] : '', $wt === 'Y' ? 'да' : ($wt === 'N' ? 'нет' : ''),
+            isset($ss['message_count']) ? (int)$ss['message_count'] : '',
+            $r['lead']['id'] ?? '', $r['lead']['created'] ?? '', !empty($r['lead']['return_customer']) ? 'да' : '', $r['lead']['status'] ?? '',
+            $r['deal']['id'] ?? '', isset($r['deal']['stage']) ? $r['deal']['pipeline'] . ' / ' . $r['deal']['stage'] : '', $r['contact']['id'] ?? '', $r['contact']['created'] ?? '');
+        $dlg[] = $row;
     }
 
     $info = [['Параметр', 'Значение'],
@@ -1016,7 +1034,7 @@ function b24x_job_run(string $id): void
     };
     try {
         $p = $job['params'];
-        $o = ['mask' => (bool)$p['mask'], 'category' => (string)$p['category'], 'system' => !empty($p['system'])];
+        $o = ['mask' => (bool)$p['mask'], 'category' => (string)$p['category'], 'system' => !empty($p['system']), 'dialogs' => ($p['kind'] ?? 'all') !== 'crm'];
         $data = ($p['source'] ?? 'rest') === 'db'
             ? b24db_collect((string)$p['from'], (string)$p['to'], $o, $say, $password)
             : b24x_collect((string)$p['from'], (string)$p['to'], $o, $say);

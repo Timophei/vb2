@@ -714,8 +714,8 @@ function view_b24x(array $view): void
       <?php $job = b24x_job_latest(); if ($job): view_b24x_job($job); endif; ?>
       <form method="post" class="b24x-form"><?= csrf_field('b24x_start', ['back' => 'tab=settings#b24x']) ?>
         <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:end">
-          <label>С <input type="date" name="from" required value="<?= h($first->format('Y-m-d')) ?>"></label>
-          <label>По <input type="date" name="to" required value="<?= h($last->format('Y-m-d')) ?>" max="<?= h((new DateTimeImmutable('now', $tz))->format('Y-m-d')) ?>"></label>
+          <label>С <input type="date" name="from" required value="<?= h(setting('b24x_from') ?: $first->format('Y-m-d')) ?>"></label>
+          <label>По <input type="date" name="to" required value="<?= h(setting('b24x_to') ?: $last->format('Y-m-d')) ?>" max="<?= h((new DateTimeImmutable('now', $tz))->format('Y-m-d')) ?>"></label>
           <label>Воронка сделок
             <select name="category">
               <option value="">все воронки</option>

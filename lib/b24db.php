@@ -347,36 +347,37 @@ function b24db_collect(string $from, string $to, array $opt, ?callable $progress
         }
         foreach ($calls as $c) $bind[-(int)$c['ID']] = $actBind[(int)$c['ID']] ?? [];
 
-        // переписка: кусками по 100 сессий, сообщения чата в диапазоне START_ID..END_ID сессии
+        // переписка: каждой сессии — ровно её сообщения (CHAT_ID + диапазон ID START_ID..END_ID; индекс CHAT_ID+ID),
+        // по 50 сессий в одном запросе UNION ALL. Для выгрузки только CRM переписка не нужна — пропускаем.
         $hist = [];
         $authors = [];
         $done = 0;
-        foreach (array_chunk($sessRows, 100) as $chunk) {
-            $chats = array_map(fn($s) => (int)$s['CHAT_ID'], $chunk);
-            $minId = min(array_map(fn($s) => (int)($s['START_ID'] ?? 0), $chunk));
-            $msgs = b24db_q($pdo, 'SELECT ID, CHAT_ID, AUTHOR_ID, MESSAGE, DATE_CREATE FROM b_im_message WHERE CHAT_ID IN (' . b24db_in($chats) . ') AND ID >= ? ORDER BY ID', [$minId]);
+        $dialogs = $opt['dialogs'] ?? true;
+        foreach ($dialogs ? array_chunk($sessRows, 50) : [] as $chunk) {
+            $parts = [];
+            foreach ($chunk as $s) {
+                $sid = (int)$s['ID'];
+                $chat = (int)$s['CHAT_ID'];
+                $start = (int)($s['START_ID'] ?? 0);
+                $end = (int)($s['END_ID'] ?? 0);
+                $cond = $start ? "ID >= $start" . ($end ? " AND ID <= $end" : '')
+                    : 'DATE_CREATE >= ' . $pdo->quote((string)$s['DATE_CREATE']) . ((string)($s['DATE_CLOSE'] ?? '') !== '' ? ' AND DATE_CREATE <= ' . $pdo->quote((string)$s['DATE_CLOSE']) : '');
+                $parts[] = "(SELECT $sid AS SID, ID, AUTHOR_ID, MESSAGE, DATE_CREATE FROM b_im_message WHERE CHAT_ID = $chat AND $cond)";
+            }
+            $msgs = b24db_q($pdo, implode(' UNION ALL ', $parts));
             $files = [];
             foreach (array_chunk(array_column($msgs, 'ID'), 1000) as $mc) {
                 foreach (b24db_try($pdo, "SELECT MESSAGE_ID, PARAM_VALUE FROM b_im_message_param WHERE PARAM_NAME = 'FILE_ID' AND MESSAGE_ID IN (" . b24db_in($mc) . ")", [], $ref, 'Вложения') as $p) $files[(int)$p['MESSAGE_ID']][] = $p['PARAM_VALUE'];
             }
-            $byChat = [];
-            foreach ($msgs as $m) $byChat[(int)$m['CHAT_ID']][] = $m;
             foreach ($chunk as $s) {
-                $sid = (int)$s['ID'];
-                $start = (int)($s['START_ID'] ?? 0);
-                $end = (int)($s['END_ID'] ?? 0);
                 $client = (int)($s['USER_ID'] ?? 0) ?: (int)(explode('|', (string)($s['USER_CODE'] ?? ''))[3] ?? 0);
-                $h = ['chatId' => (int)$s['CHAT_ID'], 'message' => [], 'users' => [], 'client_id' => $client];
-                foreach ($byChat[(int)$s['CHAT_ID']] ?? [] as $m) {
-                    $id = (int)$m['ID'];
-                    if ($start && $id < $start) continue;
-                    if ($end && $id > $end) continue;
-                    if (!$start && ($m['DATE_CREATE'] < $s['DATE_CREATE'] || ((string)($s['DATE_CLOSE'] ?? '') !== '' && $m['DATE_CREATE'] > $s['DATE_CLOSE']))) continue;
-                    $h['message'][$id] = ['id' => $id, 'author_id' => (int)$m['AUTHOR_ID'], 'date' => $m['DATE_CREATE'], 'text' => (string)$m['MESSAGE'],
-                        'params' => isset($files[$id]) ? ['FILE_ID' => $files[$id]] : []];
-                    $authors[] = (int)$m['AUTHOR_ID'];
-                }
-                $hist[$sid] = $h;
+                $hist[(int)$s['ID']] = ['chatId' => (int)$s['CHAT_ID'], 'message' => [], 'users' => [], 'client_id' => $client];
+            }
+            foreach ($msgs as $m) {
+                $id = (int)$m['ID'];
+                $hist[(int)$m['SID']]['message'][$id] = ['id' => $id, 'author_id' => (int)$m['AUTHOR_ID'], 'date' => $m['DATE_CREATE'], 'text' => (string)$m['MESSAGE'],
+                    'params' => isset($files[$id]) ? ['FILE_ID' => $files[$id]] : []];
+                $authors[] = (int)$m['AUTHOR_ID'];
             }
             $done += count($chunk);
             $say("переписка: $done из " . count($sessRows));
