@@ -135,8 +135,8 @@ function b24db_connect(string $password, B24dbTunnel $t): PDO
         $hint = str_contains($e->getMessage(), '[1045]') ? ' — SSH-туннель работает, но MySQL не принял пароль: проверьте, что введён текущий пароль vb2_read без лишних символов' : '';
         throw new RuntimeException('MySQL: ' . $e->getMessage() . $hint);
     }
-    // предохранители: только чтение, ни один запрос не дольше 60 с (MySQL 5.7+ / MariaDB)
-    foreach (['SET SESSION TRANSACTION READ ONLY', 'SET SESSION MAX_EXECUTION_TIME = 60000', 'SET SESSION max_statement_time = 60'] as $q) {
+    // предохранители: только чтение, MySQL сам обрывает запрос дольше 20 с (MySQL 5.7+ / MariaDB)
+    foreach (['SET SESSION TRANSACTION READ ONLY', 'SET SESSION MAX_EXECUTION_TIME = 20000', 'SET SESSION max_statement_time = 20'] as $q) {
         try { $pdo->exec($q); } catch (Throwable $e) { /* не поддерживается этой версией */ }
     }
     return $pdo;
@@ -156,12 +156,48 @@ function b24db_tz(PDO $pdo): DateTimeZone
 /*  Выборки                                                            */
 /* ------------------------------------------------------------------ */
 
+const B24DB_SLOW_SEC = 15;   // запрос дольше — останавливаем всю выгрузку: база портала рабочая
+
 function b24db_q(PDO $pdo, string $sql, array $args = []): array
 {
     if (is_callable($GLOBALS['B24X_HOOK'] ?? null)) ($GLOBALS['B24X_HOOK'])('sql');
-    $st = $pdo->prepare($sql);
-    $st->execute($args);
-    return $st->fetchAll();
+    $t0 = microtime(true);
+    try {
+        $st = $pdo->prepare($sql);
+        $st->execute($args);
+        $rows = $st->fetchAll();
+    } catch (PDOException $e) {
+        if (str_contains($e->getMessage(), '3024') || stripos($e->getMessage(), 'max_statement_time') !== false || stripos($e->getMessage(), 'interrupted') !== false) {
+            throw new B24xAbort('MySQL оборвал долгий запрос — выгрузка остановлена, чтобы не нагружать базу. Запрос: ' . mb_substr(preg_replace('/\s+/', ' ', $sql), 0, 160));
+        }
+        throw $e;
+    }
+    $sec = microtime(true) - $t0;
+    if ($sec > B24DB_SLOW_SEC) throw new B24xAbort(sprintf('Запрос к базе шёл %.0f с — выгрузка остановлена, чтобы не нагружать портал. Запрос: %s', $sec, mb_substr(preg_replace('/\s+/', ' ', $sql), 0, 160)));
+    return $rows;
+}
+
+/** Индекс b_im_message по (CHAT_ID, DATE_CREATE) — без него переписку не читаем (иначе MySQL идёт по первичному ключу через всю таблицу). */
+function b24db_msg_index(PDO $pdo): string
+{
+    $idx = [];
+    foreach (b24db_q($pdo, 'SHOW INDEX FROM b_im_message') as $r) $idx[$r['Key_name']][(int)$r['Seq_in_index']] = $r['Column_name'];
+    foreach ($idx as $name => $cols) if (($cols[1] ?? '') === 'CHAT_ID' && ($cols[2] ?? '') === 'DATE_CREATE') return (string)$name;
+    throw new B24xAbort('В b_im_message нет индекса (CHAT_ID, DATE_CREATE) — переписку не выгружаю, чтобы не нагружать базу.');
+}
+
+/** Запрос сообщений одной сессии: только её чат и её окно времени, по индексу чат+дата. */
+function b24db_msg_sql(string $idx, array $s, string $nowDb): array
+{
+    $from = date('Y-m-d H:i:s', strtotime((string)$s['DATE_CREATE']) - 300);
+    $endTs = (string)($s['DATE_CLOSE'] ?? '') ?: (string)($s['DATE_LAST_MESSAGE'] ?? '') ?: $nowDb;
+    $to = date('Y-m-d H:i:s', strtotime($endTs) + 300);
+    $start = (int)($s['START_ID'] ?? 0);
+    $end = (int)($s['END_ID'] ?? 0);
+    $sql = "SELECT ID, AUTHOR_ID, MESSAGE, DATE_CREATE FROM b_im_message FORCE INDEX (`$idx`)
+        WHERE CHAT_ID = ? AND DATE_CREATE >= ? AND DATE_CREATE <= ?" . ($start ? " AND ID >= $start" : '') . ($end ? " AND ID <= $end" : '') . '
+        ORDER BY DATE_CREATE, ID LIMIT 3000';
+    return [$sql, [(int)$s['CHAT_ID'], $from, $to]];
 }
 
 /** Запрос, ошибка которого не критична (таблицы нет в этой версии). */
@@ -347,40 +383,40 @@ function b24db_collect(string $from, string $to, array $opt, ?callable $progress
         }
         foreach ($calls as $c) $bind[-(int)$c['ID']] = $actBind[(int)$c['ID']] ?? [];
 
-        // переписка: каждой сессии — ровно её сообщения (CHAT_ID + диапазон ID START_ID..END_ID; индекс CHAT_ID+ID),
-        // по 50 сессий в одном запросе UNION ALL. Для выгрузки только CRM переписка не нужна — пропускаем.
+        // переписка: по запросу на сессию — её чат и её окно времени, принудительно по индексу (CHAT_ID, DATE_CREATE).
+        // Перед первым запросом — EXPLAIN: если план не по индексу или строк много, переписку не читаем.
+        // Для выгрузки только CRM переписка не нужна — пропускаем.
         $hist = [];
         $authors = [];
-        $done = 0;
         $dialogs = $opt['dialogs'] ?? true;
-        foreach ($dialogs ? array_chunk($sessRows, 50) : [] as $chunk) {
-            $parts = [];
-            foreach ($chunk as $s) {
-                $sid = (int)$s['ID'];
-                $chat = (int)$s['CHAT_ID'];
-                $start = (int)($s['START_ID'] ?? 0);
-                $end = (int)($s['END_ID'] ?? 0);
-                $cond = $start ? "ID >= $start" . ($end ? " AND ID <= $end" : '')
-                    : 'DATE_CREATE >= ' . $pdo->quote((string)$s['DATE_CREATE']) . ((string)($s['DATE_CLOSE'] ?? '') !== '' ? ' AND DATE_CREATE <= ' . $pdo->quote((string)$s['DATE_CLOSE']) : '');
-                $parts[] = "(SELECT $sid AS SID, ID, AUTHOR_ID, MESSAGE, DATE_CREATE FROM b_im_message WHERE CHAT_ID = $chat AND $cond)";
+        if ($dialogs && $sessRows) {
+            $idx = b24db_msg_index($pdo);
+            $nowDb = (string)b24db_q($pdo, 'SELECT NOW() AS n')[0]['n'];
+            [$sql, $args] = b24db_msg_sql($idx, $sessRows[0], $nowDb);
+            $plan = b24db_q($pdo, 'EXPLAIN ' . $sql, $args)[0] ?? [];
+            if (($plan['key'] ?? '') !== $idx || (int)($plan['rows'] ?? 0) > 50000) {
+                throw new B24xAbort('План запроса переписки небезопасный (индекс: ' . ($plan['key'] ?? '—') . ', строк: ' . ($plan['rows'] ?? '?') . ') — переписку не выгружаю.');
             }
-            $msgs = b24db_q($pdo, implode(' UNION ALL ', $parts));
-            $files = [];
-            foreach (array_chunk(array_column($msgs, 'ID'), 1000) as $mc) {
-                foreach (b24db_try($pdo, "SELECT MESSAGE_ID, PARAM_VALUE FROM b_im_message_param WHERE PARAM_NAME = 'FILE_ID' AND MESSAGE_ID IN (" . b24db_in($mc) . ")", [], $ref, 'Вложения') as $p) $files[(int)$p['MESSAGE_ID']][] = $p['PARAM_VALUE'];
-            }
-            foreach ($chunk as $s) {
+            $n = 0;
+            foreach ($sessRows as $s) {
+                [$sql, $args] = b24db_msg_sql($idx, $s, $nowDb);
+                $msgs = b24db_q($pdo, $sql, $args);
                 $client = (int)($s['USER_ID'] ?? 0) ?: (int)(explode('|', (string)($s['USER_CODE'] ?? ''))[3] ?? 0);
-                $hist[(int)$s['ID']] = ['chatId' => (int)$s['CHAT_ID'], 'message' => [], 'users' => [], 'client_id' => $client];
+                $h = ['chatId' => (int)$s['CHAT_ID'], 'message' => [], 'users' => [], 'client_id' => $client];
+                $files = [];
+                if ($msgs) {
+                    foreach (b24db_try($pdo, "SELECT MESSAGE_ID, PARAM_VALUE FROM b_im_message_param WHERE MESSAGE_ID IN (" . b24db_in(array_column($msgs, 'ID')) . ") AND PARAM_NAME = 'FILE_ID'", [], $ref, 'Вложения') as $p) $files[(int)$p['MESSAGE_ID']][] = $p['PARAM_VALUE'];
+                }
+                foreach ($msgs as $m) {
+                    $id = (int)$m['ID'];
+                    $h['message'][$id] = ['id' => $id, 'author_id' => (int)$m['AUTHOR_ID'], 'date' => $m['DATE_CREATE'], 'text' => (string)$m['MESSAGE'],
+                        'params' => isset($files[$id]) ? ['FILE_ID' => $files[$id]] : []];
+                    $authors[] = (int)$m['AUTHOR_ID'];
+                }
+                $hist[(int)$s['ID']] = $h;
+                if (++$n % 25 === 0 || $n === count($sessRows)) $say("переписка: $n из " . count($sessRows));
+                usleep(30000); // пауза: база рабочая
             }
-            foreach ($msgs as $m) {
-                $id = (int)$m['ID'];
-                $hist[(int)$m['SID']]['message'][$id] = ['id' => $id, 'author_id' => (int)$m['AUTHOR_ID'], 'date' => $m['DATE_CREATE'], 'text' => (string)$m['MESSAGE'],
-                    'params' => isset($files[$id]) ? ['FILE_ID' => $files[$id]] : []];
-                $authors[] = (int)$m['AUTHOR_ID'];
-            }
-            $done += count($chunk);
-            $say("переписка: $done из " . count($sessRows));
         }
 
         // связанные записи вне периода
